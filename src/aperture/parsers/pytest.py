@@ -173,9 +173,11 @@ class PytestParser(LogParser):
         """Parse pytest log and extract sections."""
         sections: dict[str, LogSection] = {}
 
-        # Strip log prefixes (timestamps, step names) from ALL lines first
+        # Strip ANSI codes and log prefixes (timestamps, step names) from ALL lines
         # This makes pattern matching much more reliable
-        cleaned_lines = [LOG_PREFIX_PATTERN.sub("", line) for line in log_lines]
+        cleaned_lines = [
+            strip_ansi(LOG_PREFIX_PATTERN.sub("", line)) for line in log_lines
+        ]
 
         # Parse slowest tests
         slow_text = parse_slowest_lines(cleaned_lines)
