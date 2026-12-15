@@ -201,3 +201,49 @@ class TestWarningsExtraction:
         # Should NOT include coverage section
         assert "tests coverage" not in warnings_content.lower()
         assert "Stmts   Miss  Cover" not in warnings_content
+
+
+class TestMultiJobDetection:
+    """Detection on multi-job workflow logs (pytest output mid-log)."""
+
+    @staticmethod
+    def _multi_job_log() -> list[str]:
+        """Build a combined multi-job log with pytest output in the middle.
+
+        More than 500 lines before and 1000 lines after the pytest
+        block, which defeats detection windows that only sample the
+        head and tail of the log.
+        """
+        padding = (
+            "other-job\tUNKNOWN STEP\t2026-12-15T09:00:00.0000000Z some setup output"
+        )
+        pytest_block = [
+            "test\tUNKNOWN STEP\t2026-12-15T09:05:00.0000000Z ============================== warnings summary ===============================",
+            "test\tUNKNOWN STEP\t2026-12-15T09:05:00.0000000Z tests/test_a.py::test_one",
+            "test\tUNKNOWN STEP\t2026-12-15T09:05:00.0000000Z   UserWarning: something is deprecated",
+            "test\tUNKNOWN STEP\t2026-12-15T09:05:00.0000000Z ============================== tests coverage ===============================",
+            "test\tUNKNOWN STEP\t2026-12-15T09:05:00.0000000Z Name                 Stmts   Miss  Cover",
+            "test\tUNKNOWN STEP\t2026-12-15T09:05:00.0000000Z ================================= slowest 5 durations =================================",
+            "test\tUNKNOWN STEP\t2026-12-15T09:05:00.0000000Z 1.23s call     tests/test_a.py::test_one",
+        ]
+        lines = [padding] * 600
+        lines.extend(pytest_block)
+        lines.extend([padding] * 1100)
+        return lines
+
+    def test_detection_finds_mid_log_pytest(self):
+        """pytest output between other jobs is still detected."""
+        lines = self._multi_job_log()
+        parser = detect_parser(lines)
+        assert isinstance(parser, PytestParser)
+        assert parser.name() == "pytest"
+
+    def test_sections_parse_on_multi_job_log(self):
+        """All three sections extract from a mid-log pytest block."""
+        lines = self._multi_job_log()
+        parser = PytestParser()
+        sections = parser.parse(lines)
+        assert sections["slow"].content is not None
+        assert sections["warnings"].content is not None
+        assert "UserWarning" in sections["warnings"].content
+        assert sections["coverage"].content is not None

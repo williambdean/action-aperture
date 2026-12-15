@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import re
+import sys
 
 import typer
 from rich.console import Console
@@ -22,54 +24,20 @@ from .ui import JobViewScreen, LoadingScreen, RunPickerScreen, WorkflowPickerScr
 app = typer.Typer(help="Action Aperture - GitHub Actions log viewer")
 console = Console()
 
+ANSI_ESCAPE_PATTERN = re.compile(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
 
-@app.callback(
-    invoke_without_command=True, context_settings={"allow_interspersed_args": False}
-)
-def main(
-    ctx: Context,
-    repo: str | None = typer.Argument(
-        None,
-        help="Repository owner/name (e.g., owner/repo). If omitted, auto-detected from git.",
-    ),
-    run_id: str | None = typer.Option(
-        None, "--run-id", help="Workflow run ID to inspect"
-    ),
-    run_url: str | None = typer.Option(
-        None, "--run-url", help="Workflow run URL to inspect"
-    ),
-    job_id: int | None = typer.Option(None, "--job-id", help="Job ID to pre-select"),
-    workflow: str | None = typer.Option(
-        None, "--workflow", help="Workflow name to select (skips workflow picker)"
-    ),
-    latest: bool = typer.Option(
-        False,
-        "--latest",
-        help="Auto-select latest successful run (requires --workflow)",
-    ),
-) -> None:
+
+@app.callback(invoke_without_command=True)
+def main(ctx: Context) -> None:
     """
     Action Aperture - GitHub Actions log viewer.
 
     If no subcommand is provided, launches the interactive TUI.
     """
     if ctx.invoked_subcommand is None:
-        if latest and not workflow:
-            console.print(
-                "[red]Error:[/red] --latest requires --workflow to be specified"
-            )
-            raise typer.Exit(1)
+        resolved_repo = resolve_repo(None)
 
-        resolved_repo = resolve_repo(repo)
-
-        aperture_app = ApertureApp(
-            repo=resolved_repo,
-            run_id=run_id,
-            run_url=run_url,
-            job_id=job_id,
-            workflow=workflow,
-            latest=latest,
-        )
+        aperture_app = ApertureApp(repo=resolved_repo)
         aperture_app.run()
 
 
@@ -285,6 +253,207 @@ def tui(
         latest=latest,
     )
     aperture_app.run()
+
+
+@app.command()
+def parse(
+    repo: str | None = typer.Option(
+        None,
+        "--repo",
+        "-r",
+        help="Repository owner/name (e.g., owner/repo). If omitted, auto-detected from git.",
+    ),
+    run_id: str | None = typer.Option(None, "--run-id", help="Workflow run ID"),
+    run_url: str | None = typer.Option(None, "--run-url", help="Workflow run URL"),
+    workflow: str | None = typer.Option(
+        None, "--workflow", help="Workflow name to auto-detect run from"
+    ),
+    latest: bool = typer.Option(
+        False,
+        "--latest",
+        help="Auto-select latest successful run (requires --workflow)",
+    ),
+    job_id: int | None = typer.Option(
+        None, "--job-id", help="Specific job ID to parse"
+    ),
+    section: list[str] = typer.Option(
+        [],
+        "--section",
+        help="Section(s) to output. Can be specified multiple times. Defaults to 'raw'.",
+    ),
+    list_sections: bool = typer.Option(
+        False, "--list-sections", help="List available sections and exit"
+    ),
+    ansi: bool = typer.Option(
+        True, "--ansi/--no-ansi", help="Enable ANSI color codes in output"
+    ),
+) -> None:
+    """
+    Parse GitHub Actions logs and output sections to stdout.
+
+    Supports piping to other tools. Use multiple --section flags to output multiple sections.
+    Use --no-ansi for clean output without color codes.
+    """
+    asyncio.run(
+        _parse_async(
+            repo=repo,
+            run_id=run_id,
+            run_url=run_url,
+            workflow=workflow,
+            latest=latest,
+            job_id=job_id,
+            section=section,
+            list_sections=list_sections,
+            ansi=ansi,
+        )
+    )
+
+
+async def _parse_async(
+    repo: str | None,
+    run_id: str | None,
+    run_url: str | None,
+    workflow: str | None,
+    latest: bool,
+    job_id: int | None,
+    section: list[str],
+    list_sections: bool,
+    ansi: bool,
+) -> None:
+    from .core import fetch_job_log, fetch_runs
+    from .parsers import detect_parser
+
+    if latest and not workflow:
+        console.print("[red]Error:[/red] --latest requires --workflow to be specified")
+        raise typer.Exit(1)
+
+    if not run_id and not run_url and not workflow:
+        console.print(
+            "[red]Error:[/red] Either --run-id, --run-url, or --workflow must be specified"
+        )
+        raise typer.Exit(1)
+
+    try:
+        resolved_repo = resolve_repo(repo)
+    except SystemExit as e:
+        console.print(f"[red]Error:[/red] {e}")
+        raise typer.Exit(1)
+
+    try:
+        if workflow:
+            runs = await asyncio.to_thread(fetch_runs, resolved_repo, workflow, limit=1)
+            if not runs:
+                console.print(
+                    f"[red]Error:[/red] No successful runs found for workflow '{workflow}'"
+                )
+                raise typer.Exit(1)
+            derived_run_id = str(runs[0].id)
+        else:
+            derived_run_id, _ = await asyncio.to_thread(
+                derive_run_id, run_id, run_url, resolved_repo
+            )
+    except SystemExit as e:
+        console.print(f"[red]Error:[/red] {e}")
+        raise typer.Exit(1)
+
+    try:
+        if job_id:
+            print(f"Fetching job {job_id}...", file=sys.stderr)
+            raw_log = await asyncio.to_thread(
+                fetch_job_log, job_id, derived_run_id, resolved_repo
+            )
+        else:
+            raw_log = await _fetch_all_job_logs_async(derived_run_id, resolved_repo)
+    except Exception as e:
+        console.print(f"[red]Error:[/red] Failed to fetch logs: {e}")
+        raise typer.Exit(1)
+
+    if not ansi:
+        raw_log = ANSI_ESCAPE_PATTERN.sub("", raw_log)
+
+    lines = raw_log.splitlines()
+    parser = detect_parser(lines)
+    parsed_sections = parser.parse(lines)
+
+    if list_sections:
+        available = parser.get_section_names() + ["raw"]
+        console.print("Available sections:")
+        for s in available:
+            display_name = (
+                parser.get_section_display_name(s) if s != "raw" else "Raw log"
+            )
+            console.print(f"  {s}: {display_name}")
+        return
+
+    requested_sections = section if section else ["raw"]
+
+    available = parser.get_section_names() + ["raw"]
+    invalid_sections = [s for s in requested_sections if s not in available]
+    if invalid_sections:
+        console.print(
+            f"[red]Error:[/red] Invalid section(s): {', '.join(invalid_sections)}"
+        )
+        print(f"Available sections: {', '.join(available)}", file=sys.stderr)
+        raise typer.Exit(1)
+
+    output_func = console.print if ansi else print
+
+    for i, section_name in enumerate(requested_sections):
+        if i > 0:
+            print()
+
+        if section_name == "raw":
+            if len(requested_sections) > 1:
+                print(f"=== Section: {section_name} ===")
+            output_func(raw_log, end="")
+        else:
+            log_section = parsed_sections.get(section_name)
+            if not log_section:
+                print(
+                    f"[yellow]Warning:[/yellow] Section '{section_name}' not available",
+                    file=sys.stderr,
+                )
+                continue
+
+            if log_section.error:
+                print(f"[yellow]Warning:[/yellow] {log_section.error}", file=sys.stderr)
+                continue
+
+            if len(requested_sections) > 1:
+                print(f"=== Section: {section_name} ===")
+
+            output_func(log_section.content or "", end="")
+
+
+async def _fetch_all_job_logs_async(run_id: str, repo: str) -> str:
+    from .core import JobInfo, fetch_job_log, fetch_jobs
+
+    jobs = await asyncio.to_thread(fetch_jobs, run_id, repo)
+
+    if not jobs:
+        raise Exception(f"No jobs found for run {run_id}")
+
+    print(f"Fetching {len(jobs)} jobs...", file=sys.stderr)
+
+    async def fetch_one_job(job: JobInfo) -> tuple[JobInfo, str | None]:
+        try:
+            log = await asyncio.to_thread(fetch_job_log, job.id, run_id, repo)
+            return (job, log)
+        except Exception as e:
+            print(
+                f"[yellow]Warning:[/yellow] Failed to fetch log for job {job.name}: {e}",
+                file=sys.stderr,
+            )
+            return (job, None)
+
+    results = await asyncio.gather(*[fetch_one_job(job) for job in jobs])
+
+    logs: list[str] = []
+    for job, log in results:
+        if log:
+            logs.append(f"=== Job: {job.name} ===\n{log.rstrip()}\n")
+
+    return "\n".join(logs)
 
 
 if __name__ == "__main__":

@@ -153,14 +153,12 @@ class PytestParser(LogParser):
         Looks for pytest-specific markers like slowest tests section,
         warnings summary, or coverage reports.
 
-        Checks both the beginning and end of the log since pytest output
-        often appears at the end after setup steps.
+        Scans the entire log: in multi-job workflow runs, pytest output
+        can sit in the middle of the combined log (after later jobs'
+        setup steps), far outside the first or last lines.
         """
-        # Check first 500 and last 1000 lines (pytest output is usually at the end)
-        lines_to_check = log_lines[:500] + log_lines[-1000:]
-
         # Strip ANSI codes before checking patterns
-        cleaned_lines = [strip_ansi(line) for line in lines_to_check]
+        cleaned_lines = [strip_ansi(line) for line in log_lines]
         log_text = "\n".join(cleaned_lines)
 
         return bool(
@@ -173,9 +171,11 @@ class PytestParser(LogParser):
         """Parse pytest log and extract sections."""
         sections: dict[str, LogSection] = {}
 
-        # Strip log prefixes (timestamps, step names) from ALL lines first
+        # Strip ANSI codes and log prefixes (timestamps, step names) from ALL lines
         # This makes pattern matching much more reliable
-        cleaned_lines = [LOG_PREFIX_PATTERN.sub("", line) for line in log_lines]
+        cleaned_lines = [
+            strip_ansi(LOG_PREFIX_PATTERN.sub("", line)) for line in log_lines
+        ]
 
         # Parse slowest tests
         slow_text = parse_slowest_lines(cleaned_lines)
