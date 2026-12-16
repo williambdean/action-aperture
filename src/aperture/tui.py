@@ -5,13 +5,16 @@ from __future__ import annotations
 import asyncio
 import re
 import sys
+from dataclasses import dataclass
 
 import typer
 from rich.console import Console
+from rich.table import Table
 from textual.app import App
 from typer import Context
 
 from .core import (
+    JobInfo,
     RunInfo,
     derive_run_id,
     fetch_jobs,
@@ -19,6 +22,8 @@ from .core import (
     fetch_workflows,
     resolve_repo,
 )
+from .parsers import detect_parser
+from .parsers.pytest import LOG_PREFIX_PATTERN, PytestParser, strip_ansi
 from .ui import JobViewScreen, LoadingScreen, RunPickerScreen, WorkflowPickerScreen
 
 app = typer.Typer(help="Action Aperture - GitHub Actions log viewer")
@@ -211,6 +216,214 @@ class ApertureApp(App):
             ),
             handle_job_screen_dismiss,
         )
+
+
+@dataclass
+class RunTrend:
+    """Aggregated metrics for one workflow run, for the trend table."""
+
+    run: RunInfo
+    counts: dict[str, int | None]
+    warning_sources: list[str]
+    jobs: list[JobInfo]
+
+
+PYTEST_SUMMARY_LINE_PATTERN = re.compile(r"^=+.*=+$")
+PYTEST_SUMMARY_RESULT_PATTERN = re.compile(
+    r"\d+ passed|\d+ failed|\d+ skipped|no tests ran"
+)
+WARNING_CATEGORY_PATTERN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*Warning\b")
+# `gh run view --log` emits ANSI codes as literal `^[` caret notation,
+# e.g. `^[[33m`, instead of real escape bytes.
+CARET_ANSI_PATTERN = re.compile(r"\^\[(?:\[)?[0-?]*[ -/]*[@-~]")
+
+
+def _clean_log_text(log_text: str) -> str:
+    """Strip ANSI codes and job/step prefixes so pytest lines are matchable."""
+    return "\n".join(
+        strip_ansi(CARET_ANSI_PATTERN.sub("", LOG_PREFIX_PATTERN.sub("", line)))
+        for line in log_text.splitlines()
+    )
+
+
+def count_test_results(log_text: str) -> dict[str, int | None]:
+    """Count pytest passed/failed/skipped/warnings from a combined run log.
+
+    Sums across every pytest summary line (one per job) and returns None
+    values when no pytest summary is present at all.
+    """
+    counts: dict[str, int | None] = {
+        "passed": None,
+        "failed": None,
+        "skipped": None,
+        "warnings": None,
+    }
+    totals: dict[str, int] = {
+        "passed": 0,
+        "failed": 0,
+        "skipped": 0,
+        "warnings": 0,
+    }
+    found = False
+    for line in _clean_log_text(log_text).splitlines():
+        if not PYTEST_SUMMARY_LINE_PATTERN.match(line):
+            continue
+        inner = line.strip().strip("=").strip()
+        if not PYTEST_SUMMARY_RESULT_PATTERN.search(inner):
+            continue
+        found = True
+        for key in ("passed", "failed", "skipped"):
+            match = re.search(rf"(\d+) {key}", inner)
+            if match:
+                totals[key] += int(match.group(1))
+        warning_match = re.search(r"(\d+) warnings?", inner)
+        if warning_match:
+            totals["warnings"] += int(warning_match.group(1))
+    if not found:
+        return counts
+    counts.update(totals)
+    return counts
+
+
+def extract_warning_sources(log_text: str) -> list[str]:
+    """Return distinct warning categories from pytest warnings summaries."""
+    lines = _clean_log_text(log_text).splitlines()
+    parser = detect_parser(lines)
+    if not isinstance(parser, PytestParser):
+        return []
+    warnings_section = parser.parse(lines).get("warnings")
+    content = warnings_section.content if warnings_section else None
+    if not content:
+        return []
+    return sorted(set(WARNING_CATEGORY_PATTERN.findall(content)))
+
+
+def build_trend_table(trends: list[RunTrend]) -> Table:
+    """Build a compact one-row-per-run table of trend metrics."""
+
+    def fmt_count(value: int | None) -> str:
+        return "-" if value is None else str(value)
+
+    table = Table()
+    for column in (
+        "run",
+        "date",
+        "branch",
+        "sha",
+        "pass",
+        "fail",
+        "skip",
+        "warn",
+        "warning sources",
+        "job durations",
+    ):
+        table.add_column(column)
+    for trend in trends:
+        table.add_row(
+            str(trend.run.run_number),
+            trend.run.formatted_date,
+            trend.run.head_branch or "-",
+            trend.run.short_sha,
+            fmt_count(trend.counts["passed"]),
+            fmt_count(trend.counts["failed"]),
+            fmt_count(trend.counts["skipped"]),
+            fmt_count(trend.counts["warnings"]),
+            ", ".join(trend.warning_sources) or "-",
+            "/".join(job.duration_str for job in trend.jobs) or "-",
+        )
+    return table
+
+
+@app.command()
+def trend(
+    repo: str | None = typer.Option(
+        None,
+        "--repo",
+        "-r",
+        help="Repository owner/name (e.g., owner/repo). If omitted, auto-detected from git.",
+    ),
+    workflow: str = typer.Option("Test", "--workflow", help="Workflow name to trend"),
+    runs: int = typer.Option(
+        10, "--runs", min=1, help="Number of recent successful runs to include"
+    ),
+    ansi: bool = typer.Option(
+        True, "--ansi/--no-ansi", help="Enable ANSI color codes in output"
+    ),
+    width: int | None = typer.Option(
+        None,
+        "--width",
+        min=40,
+        help="Table width in characters (default: terminal width)",
+    ),
+) -> None:
+    """
+    Trend metrics across recent runs of a workflow.
+
+    Aggregates pytest results, warnings, and per-job durations from the logs
+    of the last N runs into one row per run.
+    """
+    asyncio.run(
+        _trend_async(repo=repo, workflow=workflow, runs=runs, ansi=ansi, width=width)
+    )
+
+
+async def _trend_async(
+    repo: str | None,
+    workflow: str,
+    runs: int,
+    ansi: bool,
+    width: int | None,
+) -> None:
+    try:
+        resolved_repo = resolve_repo(repo)
+    except SystemExit as e:
+        console.print(f"[red]Error:[/red] {e}")
+        raise typer.Exit(1)
+
+    try:
+        recent_runs = await asyncio.to_thread(
+            fetch_runs, resolved_repo, workflow, limit=runs
+        )
+    except SystemExit as e:
+        console.print(f"[red]Error:[/red] {e}")
+        raise typer.Exit(1)
+
+    if not recent_runs:
+        console.print(
+            f"[red]Error:[/red] No successful runs found for workflow '{workflow}'"
+        )
+        raise typer.Exit(1)
+
+    trends: list[RunTrend] = []
+    for run in recent_runs:
+        jobs: list[JobInfo] = []
+        log_text = ""
+        try:
+            jobs = await asyncio.to_thread(fetch_jobs, str(run.id), resolved_repo)
+            log_text = await _fetch_all_job_logs_async(str(run.id), resolved_repo)
+        except Exception as e:
+            print(
+                f"[yellow]Warning:[/yellow] Failed to fetch run {run.run_number}: {e}",
+                file=sys.stderr,
+            )
+        trends.append(
+            RunTrend(
+                run=run,
+                counts=count_test_results(log_text),
+                warning_sources=extract_warning_sources(log_text),
+                jobs=jobs,
+            )
+        )
+
+    table = build_trend_table(trends)
+    if ansi:
+        if width:
+            console.print(table, width=width)
+        else:
+            console.print(table)
+    else:
+        plain_console = Console(no_color=True, highlight=False, width=width)
+        plain_console.print(table)
 
 
 @app.command()
@@ -426,7 +639,7 @@ async def _parse_async(
 
 
 async def _fetch_all_job_logs_async(run_id: str, repo: str) -> str:
-    from .core import JobInfo, fetch_job_log, fetch_jobs
+    from .core import fetch_job_log, fetch_jobs
 
     jobs = await asyncio.to_thread(fetch_jobs, run_id, repo)
 
