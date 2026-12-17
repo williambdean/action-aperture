@@ -6,6 +6,7 @@ import json
 import os
 import re
 import subprocess
+import time
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -229,16 +230,30 @@ def fetch_runs(repo: str, workflow: str, limit: int = 10) -> list[RunInfo]:
     return runs
 
 
-def fetch_job_log(job_id: int, run_id: str, repo: str) -> str:
-    """Fetch raw log for a specific job."""
+def fetch_job_log(
+    job_id: int, run_id: str, repo: str, retries: int = 2, backoff: float = 1.5
+) -> str:
+    """Fetch raw log for a specific job.
+
+    Retries transient gh log-cache failures (e.g. "zip: not a valid
+    zip file", "unexpected EOF" from gh's log zip cache), which are
+    common on recent runs and clear on a fresh attempt.
+    """
     log_cmd = gh_command(repo, "run", "view", run_id, "--job", str(job_id), "--log")
-    try:
-        log_proc = subprocess.run(log_cmd, capture_output=True, text=True, check=True)
-        return log_proc.stdout
-    except subprocess.CalledProcessError as exc:
-        cmd_repr = " ".join(log_cmd)
-        error_msg = exc.stderr.strip() or "<no stderr>"
-        raise Exception(f"gh run view failed: {error_msg} ({cmd_repr})") from exc
+    last_error: Exception | None = None
+    for attempt in range(retries + 1):
+        try:
+            log_proc = subprocess.run(
+                log_cmd, capture_output=True, text=True, check=True
+            )
+            return log_proc.stdout
+        except subprocess.CalledProcessError as exc:
+            cmd_repr = " ".join(log_cmd)
+            error_msg = exc.stderr.strip() or "<no stderr>"
+            last_error = Exception(f"gh run view failed: {error_msg} ({cmd_repr})")
+            if attempt < retries:
+                time.sleep(backoff * (attempt + 1))
+    raise last_error  # pragma: no cover - always set when the loop exits
 
 
 def derive_run_id(
