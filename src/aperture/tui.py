@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import sys
 from dataclasses import dataclass
 
@@ -579,8 +580,6 @@ async def _parse_async(
         raise typer.Exit(1)
 
     if not ansi:
-        from .parsers.pytest import strip_ansi
-
         raw_log = strip_ansi(raw_log)
 
     lines = raw_log.splitlines()
