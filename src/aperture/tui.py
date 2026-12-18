@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import re
 import sys
 from dataclasses import dataclass
 
@@ -28,8 +27,6 @@ from .ui import JobViewScreen, LoadingScreen, RunPickerScreen, WorkflowPickerScr
 
 app = typer.Typer(help="Action Aperture - GitHub Actions log viewer")
 console = Console()
-
-ANSI_ESCAPE_PATTERN = re.compile(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
 
 
 @app.callback(invoke_without_command=True)
@@ -582,7 +579,9 @@ async def _parse_async(
         raise typer.Exit(1)
 
     if not ansi:
-        raw_log = ANSI_ESCAPE_PATTERN.sub("", raw_log)
+        from .parsers.pytest import strip_ansi
+
+        raw_log = strip_ansi(raw_log)
 
     lines = raw_log.splitlines()
     parser = detect_parser(lines)
