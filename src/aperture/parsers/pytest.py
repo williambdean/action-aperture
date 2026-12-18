@@ -25,10 +25,17 @@ LOG_PREFIX_PATTERN = re.compile(
 )
 
 
+# Real ESC-byte sequences (CSI and single-character forms), plus the
+# literal two-character "^[[" form that GitHub log archives sometimes
+# carry instead of a real ESC byte.
+ANSI_ESCAPE = re.compile(
+    r"(?:\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])|\^\[\[[0-?]*[ -/]*[@-~])"
+)
+
+
 def strip_ansi(text: str) -> str:
     """Remove ANSI escape sequences from text."""
-    ansi_escape = re.compile(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
-    return ansi_escape.sub("", text)
+    return ANSI_ESCAPE.sub("", text)
 
 
 def trim_up_to_match(pattern: re.Pattern, string: str) -> str:
